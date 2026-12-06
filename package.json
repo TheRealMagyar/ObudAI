@@ -1,0 +1,27 @@
+{
+  "name": "obudai",
+  "version": "1.0.0",
+  "description": "ObudAI API és Discord bot az Óbudai Egyetem GenAI platformjára kötve",
+  "author": "trm",
+  "type": "module",
+  "main": "api/server.js",
+  "scripts": {
+    "start": "node scripts/run.js",
+    "api": "node api/server.js",
+    "bot": "node bot/index.js",
+    "dev": "node scripts/run.js --watch",
+    "test": "node test/router.test.js && node test/admission.test.js"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "discord.js": "^14.25.1",
+    "dotenv": "^16.6.1",
+    "jszip": "^3.10.2",
+    "katex": "^0.16.27",
+    "mammoth": "^1.11.0",
+    "mysql2": "^3.26.0",
+    "pdf-parse": "^2.4.5",
+    "sharp": "^0.35.6",
+    "xlsx": "^0.18.5"
+  }
+}
