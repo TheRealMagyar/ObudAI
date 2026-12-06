@@ -1,5 +1,5 @@
 import "./env.js";
-import { Client, Events, GatewayIntentBits, Partials, REST, Routes } from "discord.js";
+import { ActivityType, Client, Events, GatewayIntentBits, Partials, REST, Routes } from "discord.js";
 import { apiBase, publicError } from "./api.js";
 import { commandsCommand, helpCommand } from "./commands/help.js";
 import { elemezdCommand } from "./commands/elemezd.js";
@@ -76,6 +76,9 @@ client.once(Events.ClientReady, async (readyClient) => {
   }
 
   await nicknameAstra(readyClient);
+  readyClient.user.setPresence({
+    activities: [{ name: "AI slop", type: ActivityType.Playing }],
+  });
   const health = await fetch(`${apiBase()}/health`).then((response) => response.ok).catch(() => false);
   if (!health) console.error("Az API nem válaszol. Indítsd el: npm run api");
   console.log(`ObudAI bejelentkezett: ${readyClient.user.tag}`);
