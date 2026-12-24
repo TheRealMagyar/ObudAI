@@ -4,6 +4,7 @@ import { waitForContext } from "./amk.js";
 import { compactDocuments, gatherBuffers, imageParts } from "./documents.js";
 import { recallMessages, rememberTurn } from "./db.js";
 import {
+  adjustPlan,
   fallbackFor,
   isAutoModel,
   isThanks,
@@ -60,12 +61,14 @@ function decodeBase64(data) {
   return inspectBase64(data).buffer;
 }
 
-function decodeDataUrl(url) {
-  const match = /^data:([^;,]+);base64,([a-z0-9+/=\s]+)$/i.exec(String(url || "").trim());
+// Több MB-os adatnál a regex a teljes szövegre drága, ezért csak a fejlécet nézi.
+export function decodeDataUrl(url) {
+  const text = String(url || "").trim();
+  const comma = text.indexOf(",");
+  const match = /^data:([^;,]+)(?:;[^;,]+)*;base64$/i.exec(comma === -1 ? "" : text.slice(0, comma));
   if (!match) return null;
-  const buffer = decodeBase64(match[2]);
-  if (!buffer) return null;
-  return { mime: match[1], buffer };
+  const buffer = decodeBase64(text.slice(comma + 1));
+  return buffer ? { mime: match[1], buffer } : null;
 }
 
 function imageUrlOf(part) {
@@ -148,10 +151,24 @@ export async function planChat(messages, model) {
   return plan;
 }
 
-function remember(channelId, author, prompt, answer) {
+async function remember(channelId, author, prompt, answer) {
   if (!channelId || !answer) return;
-  rememberTurn(channelId, author || "valaki", prompt || "[üzenet]").catch(() => {});
-  rememberTurn(channelId, "Astra", String(answer).slice(0, 1500)).catch(() => {});
+  try {
+    await rememberTurn(channelId, author || "valaki", prompt || "[üzenet]");
+    await rememberTurn(channelId, "Astra", String(answer).slice(0, 1500));
+  } catch (err) {
+    console.error("Emlékezet:", publicError(err));
+  }
+}
+
+async function recall(channelId, question) {
+  try {
+    const matching = await recallMessages(channelId, question);
+    return matching.length ? matching : await recallMessages(channelId, "");
+  } catch (err) {
+    console.error("Emlékezet:", publicError(err));
+    return [];
+  }
 }
 
 async function loadMessages(messages, solving) {
@@ -222,16 +239,31 @@ function imageContent(images, remoteUrls) {
   return [...imageParts(images || []), ...remoteUrls.map((url) => ({ type: "image_url", image_url: { url } }))];
 }
 
-async function ask(messages, selected, timeoutMs) {
+function hasImages(messages) {
+  return messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image_url"));
+}
+
+async function ask(messages, selected, timeoutMs, { maxTokens, signal, strict = false } = {}) {
   try {
-    return { text: await chat(messages, { model: selected, timeoutMs }), model: selected };
+    return { text: await chat(messages, { model: selected, timeoutMs, maxTokens, signal }), model: selected };
   } catch (err) {
-    const fallback = fallbackFor(selected);
-    if (!fallback || fallback === selected) throw err;
-    return {
-      text: await chat(messages, { model: fallback, timeoutMs: Math.min(timeoutMs, 90_000) }),
-      model: fallback,
-    };
+    if (signal?.aborted || err?.status === 401 || err?.status === 403) throw err;
+    const spare = [fallbackFor(selected)];
+    if (!strict && !hasImages(messages)) spare.push(models.flash);
+    for (const fallback of new Set(spare)) {
+      if (!fallback || fallback === selected) continue;
+      console.error(`${selected}: ${publicError(err)} Helyette: ${fallback}`);
+      try {
+        return {
+          text: await chat(messages, { model: fallback, timeoutMs: Math.min(timeoutMs, 90_000), signal }),
+          model: fallback,
+        };
+      } catch (next) {
+        if (signal?.aborted) throw next;
+        console.error(`${fallback}: ${publicError(next)}`);
+      }
+    }
+    throw err;
   }
 }
 
@@ -241,20 +273,20 @@ async function runPlan(plan, prepared) {
     : systemPrompt;
   const withImages = chatMessages(system, prepared.messages, prepared.extra, prepared.images);
   const question = prepared.question || "Nézd meg a csatolmányt.";
+  const { signal } = prepared;
 
   if (plan.steps?.includes("vision") && plan.steps.includes("code")) {
     const extracted = await ask(
       [
-        { role: "system", content: "Írd ki a képen látható feladat szövegét. Ne oldd meg." },
         {
-          role: "user",
-          content: prepared.images.length
-            ? [{ type: "text", text: question }, ...prepared.images]
-            : question,
+          role: "system",
+          content: "Írd ki szó szerint a képen látható feladat vagy kód teljes szövegét, a képleteket LaTeX-ben. Ha ábra van, írd le. Ne oldd meg.",
         },
+        { role: "user", content: [{ type: "text", text: question }, ...prepared.images] },
       ],
       models.vision,
       90_000,
+      { maxTokens: 2500, signal },
     );
     const solved = await ask(
       [
@@ -263,6 +295,7 @@ async function runPlan(plan, prepared) {
       ],
       models.code,
       plan.timeoutMs,
+      { signal },
     );
     return { answer: solved.text, outline: "", model: solved.model };
   }
@@ -276,6 +309,7 @@ async function runPlan(plan, prepared) {
       ],
       models.mid,
       25_000,
+      { signal },
     ).catch(() => ({ text: "", model: models.mid }));
     const solved = await ask(
       [
@@ -284,14 +318,16 @@ async function runPlan(plan, prepared) {
       ],
       models.code,
       plan.timeoutMs,
+      { signal },
     );
     const outline = await outlined;
     return { answer: solved.text, outline: String(outline.text || "").slice(0, 500), model: solved.model };
   }
 
   const selected = plan.model || modelForStep(plan.steps?.[0]);
-  let result = await ask(withImages, selected, plan.timeoutMs);
-  if (prepared.text && /nincs konkrét feladat|pontosítsd|nem látom a feladat|nem látszik/i.test(result.text)) {
+  const options = { signal, strict: plan.source === "request" };
+  let result = await ask(withImages, selected, plan.timeoutMs, options);
+  if (prepared.text && /nincs konkrét feladat|pontosítsd|nem látom a (?:feladat|csatol|fájl|dokumentum)/i.test(result.text)) {
     result = await ask(
       chatMessages(
         `${systemPrompt}\nA dokumentum vagy a kép az üzenetben van. Válaszolj arra. Ne kérj pontosítást, és ne mondd, hogy nem látod.`,
@@ -301,6 +337,7 @@ async function runPlan(plan, prepared) {
       ),
       selected,
       plan.timeoutMs,
+      options,
     );
   }
   return { answer: result.text, outline: "", model: result.model };
@@ -319,7 +356,11 @@ function pack(plan, result) {
   };
 }
 
-async function executePlan(plan, messages, meta) {
+// Karakterben mérve ennyi dokumentum megy egy modellnek tömörítés nélkül.
+const DOCUMENT_BUDGET = { reason: 60_000, code: 24_000, mid: 24_000, vision_code: 16_000, vision: 12_000, chat: 12_000 };
+
+async function executePlan(initial, messages, meta) {
+  let plan = initial;
   const question = readSignals(messages).text.trim();
   if (plan.draft && plan.task === "chat" && plan.model === models.flash && !needsAmk(question)) {
     remember(meta.channelId, meta.author, question, plan.draft);
@@ -328,11 +369,17 @@ async function executePlan(plan, messages, meta) {
 
   const solving = Boolean(plan.steps?.includes("code") || plan.task === "code" || plan.task === "vision_code");
   const loaded = await loadMessages(messages, solving);
-  const condensed = await compactDocuments(loaded.fresh.texts, question, chat);
+  const images = imageContent(loaded.fresh.images, loaded.remoteImages);
+  plan = adjustPlan(plan, {
+    files: loaded.fresh.texts.length,
+    images: images.length,
+    chars: question.length + loaded.fresh.texts.reduce((sum, part) => sum + part.text.length, 0),
+  });
+  const condensed = await compactDocuments(loaded.fresh.texts, question, chat, DOCUMENT_BUDGET[plan.task] ?? 24_000);
   const notes = [...(loaded.fresh.notes || []), condensed.note].filter(Boolean);
   const amk = needsAmk(question) ? await waitForContext(question) : "";
   const memory =
-    needsHistory(question) && meta.channelId ? await recallMessages(meta.channelId, question).catch(() => []) : [];
+    needsHistory(question) && meta.channelId ? await recall(meta.channelId, question) : [];
   const extra = [
     memory.length ? `Régebbi emlék:\n${memory.map((row) => `${row.author}: ${String(row.body).slice(0, 240)}`).join("\n")}` : "",
     notes.length ? `Fájlmegjegyzések:\n${notes.join("\n")}` : "",
@@ -344,7 +391,8 @@ async function executePlan(plan, messages, meta) {
   const result = await runPlan(plan, {
     messages,
     extra,
-    images: imageContent(loaded.fresh.images, loaded.remoteImages),
+    images,
+    signal: meta.signal,
     text: condensed.text || "",
     thanks: isThanks(question),
     question: question || "Nézd meg a csatolmányt.",
@@ -358,7 +406,7 @@ function releaseQueue() {
   if (typeof next?.start === "function") next.start();
 }
 
-async function withHeavy(work) {
+async function withHeavy(work, signal) {
   const taken = takeHeavySlot(workQueue);
   if (taken.status === "full") {
     throw httpError(429, "Már vár egy következő feladat.", "rate_limit_error", "queue_full", 15);
@@ -369,21 +417,24 @@ async function withHeavy(work) {
     });
   }
   try {
+    // Aki közben bontotta a kapcsolatot, annak már nem dolgozunk.
+    if (signal?.aborted) throw httpError(499, "A kérést közben megszakították.", "invalid_request_error", "client_closed");
     return await work();
   } finally {
     releaseQueue();
   }
 }
 
-export async function completeChat({ messages, model, channelId = "", author = "" } = {}) {
+export async function completeChat({ messages, model, channelId = "", author = "", signal } = {}) {
   const plan = await planChat(messages, model);
   const run = () =>
     executePlan(plan, messages, {
       channelId: String(channelId || ""),
       author: String(author || ""),
+      signal,
     });
   if (plan.lane !== "heavy") return run();
-  return withHeavy(run);
+  return withHeavy(run, signal);
 }
 
 const SHORT_SUMMARY = 400;
@@ -449,7 +500,7 @@ export async function extractDocuments(files, { stream = false } = {}) {
   };
 }
 
-export async function summarizeText({ text, instruction, stream = false } = {}) {
+export async function summarizeText({ text, instruction, stream = false, signal } = {}) {
   if (stream === true) {
     throw httpError(400, "A streamelés nincs bekapcsolva.", "invalid_request_error", "stream_unsupported");
   }
@@ -470,6 +521,7 @@ export async function summarizeText({ text, instruction, stream = false } = {}) 
   const result = await completeChat({
     messages: [{ role: "user", content: `${ask}\n\nSzöveg:\n${trimmed}` }],
     model: "obudai",
+    signal,
   });
   return { summary: result.answer || "", model: result.model, task: result.task };
 }
@@ -496,7 +548,7 @@ function messagesFromLegacy({ prompt = "", context = "", files = [] } = {}) {
   return messages;
 }
 
-export async function submitAnswer(input = {}) {
+export async function submitAnswer(input = {}, signal) {
   const prompt = typeof input.prompt === "string" ? input.prompt : "";
   const files = Array.isArray(input.files) ? input.files : [];
   if (!prompt.trim() && files.length === 0) {
@@ -510,6 +562,7 @@ export async function submitAnswer(input = {}) {
     model: input.model,
     channelId: input.channelId,
     author: input.author,
+    signal,
   });
   return {
     statusCode: 200,

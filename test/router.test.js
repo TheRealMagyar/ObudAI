@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { completionText } from "../src/completion.js";
 import { contentHash } from "../src/db.js";
 import {
+  adjustPlan,
   classifyTurn,
   createWorkQueue,
   describeRoute,
+  isThanks,
   listRouterModels,
   models,
   parseDecision,
   planForTask,
   routeMessages,
-  workPlan,
+  takeHeavySlot,
 } from "../src/router.js";
 
 assert.equal(classifyTurn({ prompt: "köszi" }), "thanks");
@@ -19,22 +21,6 @@ assert.equal(classifyTurn({ prompt: "oldd meg ezt", hasFiles: true }), "task");
 assert.equal(classifyTurn({ prompt: "mi van a képen?" }), "task");
 assert.equal(classifyTurn({ prompt: "menő" }), "chat");
 assert.equal(classifyTurn({ prompt: "" }), "history");
-
-const homework = workPlan({ kind: "task", instruction: "oldd meg ezt", hasImages: false, documentChars: 3000 });
-assert.equal(homework.parallel, true);
-assert.deepEqual(homework.steps, ["outline", "code"]);
-
-const photo = workPlan({ kind: "task", instruction: "mi van a képen?", hasImages: true, documentChars: 0 });
-assert.deepEqual(photo.steps, ["vision"]);
-assert.equal(photo.parallel, false);
-
-const picturedTask = workPlan({ kind: "task", instruction: "oldd meg", hasImages: true, documentChars: 0 });
-assert.deepEqual(picturedTask.steps, ["vision", "code"]);
-assert.equal(picturedTask.parallel, false);
-
-const ping = workPlan({ kind: "chat", instruction: "menő" });
-assert.equal(ping.lane, "fast");
-assert.equal(ping.model, models.flash);
 
 const queue = createWorkQueue();
 queue.begin();
@@ -211,4 +197,33 @@ for (const id of [models.flash, models.mid, models.vision, models.codeFast, mode
 }
 assert.equal(catalog.length, ids.size);
 
-console.log("router tesztek rendben");
+for (const text of ["köszi", "köszönöm szépen!", "nagyon köszi 🙏", "thanks", "köszi a segítséget"]) assert.equal(isThanks(text), true, text);
+for (const text of ["mi a koszinusz tétel", "köszi, mikor lesz a vizsga", "köszi, és ez?", "írj egy köszöntőt"]) {
+  assert.equal(isThanks(text), false, text);
+}
+
+const unreadFile = routeMessages(
+  [{ role: "user", content: [{ type: "text", text: "foglald össze" }, { type: "file", name: "a.txt", data: "aGVsbG8=" }] }],
+  { decision: { task: "chat", answer: "Kitalált válasz" } },
+);
+assert.equal(unreadFile.task, "mid");
+assert.equal(unreadFile.draft, "");
+
+const smallPdf = routeMessages([
+  {
+    role: "user",
+    content: [{ type: "text", text: "miről szól?" }, { type: "file", name: "a.pdf", data: "A".repeat(400_000) }],
+  },
+]);
+assert.equal(smallPdf.task, "mid");
+assert.equal(adjustPlan(smallPdf, { files: 1, chars: 9000 }).task, "reason");
+assert.equal(adjustPlan(planForTask("reason"), { files: 1, chars: 500 }).task, "mid");
+assert.equal(adjustPlan(planForTask("code"), { images: 2 }).task, "vision_code");
+assert.equal(adjustPlan(planForTask("mid"), { images: 1 }).task, "vision");
+assert.equal(adjustPlan(planForTask("vision_code"), { images: 0 }).task, "code");
+assert.equal(adjustPlan(pinned, { images: 1 }), pinned);
+
+const line = createWorkQueue();
+assert.equal(takeHeavySlot(line).status, "started");
+assert.equal(takeHeavySlot(line).status, "queued");
+assert.equal(takeHeavySlot(line).status, "full");

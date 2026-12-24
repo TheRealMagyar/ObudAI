@@ -8,52 +8,31 @@ A modellválasztás a szerveren történik. Egy promptot először a kis Flash m
 | --- | --- |
 | Rövid beszélgetés | `Qwen3.8-Flash-Next` |
 | Közepes magyarázat | `qwen3.5:9b` |
-| Kód, megoldandó feladat | `qwen3.5:9b` terv, utána `qwen38udq8xl`. Időkorlátnál `qwen38udq4xl` |
+| Kód, megoldandó feladat | `qwen38udq8xl`, mellette a `qwen3.5:9b` vázlata. Időkorlátnál `qwen38udq4xl` |
 | Kép | `qwen3-vl:8b` |
 | Kép és megoldás | a látó modell kiolvassa, a `qwen38udq8xl` megírja |
 | Hosszú szöveg | `gpt-oss:120b`, időkorlátnál a `qwen3.5:9b` |
 
+A fájlok kiolvasása után a döntés még változhat: a szkennelt PDF a látó modellhez megy, és a tényleges szöveghossz dönt a közepes és a nagy modell között. A válasz `model` mezője azt mondja, amelyik tényleg válaszolt.
+
 `model: "obudai"` vagy üres mező ezt a döntést kéri. Egy konkrét modellazonosító úgy megy tovább, ahogy küldted.
 
 ## Indítás
+
+Node.js 20.9 vagy újabb kell.
 
 ```
 npm install
 npm run dev
 ```
 
-A `dev` az API-t és a botot is elindítja, és fájlváltáskor újraindítja. Külön is mehetnek: `npm run api`, `npm run bot`. A `npm start` ugyanez a kettő, újraindítás nélkül. A `npm test` a router döntéseit nézi, modellhívás nélkül.
+A `dev` az API-t és a botot is elindítja, és fájlváltáskor újraindítja. Külön is mehetnek: `npm run api`, `npm run bot`. A `npm start` ugyanez a kettő, újraindítás nélkül. A `npm test` az API-t, a routert, a fájlolvasást és a bot parancsait nézi egy helyi álmodellel, hálózat és kulcs nélkül.
 
 Az API alapból a `http://127.0.0.1:8787` címen figyel. A botnak futnia kell az API-nak, mielőtt tagelsz.
 
 ## Környezet
 
-A titkok a `.env` fájlban maradnak. Ez a minta, érték nélkül:
-
-```
-GENAI_API_KEY=
-GENAI_MODEL=Qwen3.8-Flash-Next
-GENAI_MID_MODEL=qwen3.5:9b
-GENAI_VISION_MODEL=qwen3-vl:8b
-GENAI_CODE_MODEL=qwen38udq8xl
-GENAI_CODE_FAST_MODEL=qwen38udq4xl
-GENAI_REASONING_MODEL=gpt-oss:120b
-
-API_HOST=127.0.0.1
-API_PORT=8787
-API_URL=http://127.0.0.1:8787
-OBUDAI_API_KEY=
-
-DISCORD_TOKEN=
-DISCORD_CLIENT_ID=
-DISCORD_GUILD_ID=
-
-MYSQL_HOST=
-MYSQL_PORT=3306
-MYSQL_USER=
-MYSQL_PASSWORD=
-MYSQL_DATABASE=
-```
+A titkok a `.env` fájlban maradnak. A minta a `.env.example`: másold `.env` néven, és töltsd ki.
 
 A `GENAI_API_KEY` az egyetem GenAI platformjának kulcsa (`https://genai.uni-obuda.hu/api`). Csak a szerver használja.
 
@@ -61,7 +40,7 @@ Az `OBUDAI_API_KEY` az API admin kulcsa. Loopbacken, ha üres, a helyi hívás k
 
 A `DISCORD_CLIENT_ID` elhagyható, a bot a tokenből kérdezi le. A `DISCORD_GUILD_ID` opcionális: ha megvan, a slash parancsok azonnal megjelennek azon a szerveren. Üresen a regisztráció globális, és eltarthat egy óráig.
 
-A MySQL a kari oldalak, a fájlszöveg és a csatorna emlékezetének gyorsítótára. Nélküle a bot memória nélkül fut. A jelszó csak a `.env`-ben legyen. Ha `&` vagy `#` van benne, tedd idézőjelbe.
+A MySQL a kari oldalak, a fájlszöveg és a csatorna emlékezetének gyorsítótára. Nélküle a bot memória nélkül fut. Ha induláskor nem érhető el, percenként újrapróbálja. A jelszó csak a `.env`-ben legyen. Ha `&` vagy `#` van benne, tedd idézőjelbe.
 
 ## Discord
 
@@ -70,15 +49,18 @@ A MySQL a kari oldalak, a fájlszöveg és a csatorna emlékezetének gyorsító
 3. Másold a tokent a `.env`-be.
 4. Hívd meg a botot. A `CLIENT_ID` helyére az alkalmazás azonosítója kerül:
 
-https://discord.com/oauth2/authorize?client_id=CLIENT_ID&permissions=2147601408&scope=bot%20applications.commands
+https://discord.com/oauth2/authorize?client_id=CLIENT_ID&permissions=277361314880&scope=bot%20applications.commands
 
-Jogosultságok: csatornák látása, üzenetküldés, előzmény olvasása, embed, fájl csatolása, alkalmazásparancsok.
+Jogosultságok: csatornák látása, üzenetküldés csatornában és szálban, előzmény olvasása, embed, fájl csatolása, reakció, külső emoji, alkalmazásparancsok, saját becenév, rangok kezelése. Az utóbbi a `/reactionrole` miatt kell, és Astra rangja legyen a kiosztott rang felett.
 
-Astrának sötét embedjei vannak. A `$...$` és `$$...$$` képletek képként mennek ki. A válasz a tagelés szövegéből indul, a felette lévő üzeneteket és fájlokat csak akkor húzza be, ha a kérdés kéri, vagy ha nincs külön kérdés. Kari kérdésnél az [amk.uni-obuda.hu](https://amk.uni-obuda.hu/) oldalról válaszol, linkkel.
+Astrának sötét embedjei vannak. A `$$...$$` képletek képként mennek ki, a mondaton belüli egyszerű `$...$` képletek szövegként. A válasz a tagelés szövegéből indul, mellette látja az utolsó négy üzenetet, és azt az üzenetet a fájljaival együtt, amire válaszoltál. A régebbi üzeneteket és a feljebb lévő fájlokat csak akkor húzza be, ha a kérdés kéri, vagy ha nincs külön kérdés. Egy `@everyone` nem számít tagelésnek. Kari kérdésnél az [amk.uni-obuda.hu](https://amk.uni-obuda.hu/) oldalról válaszol, linkkel.
 
 - `/help` és `/commands` ugyanaz a lista
 - `/elemezd` egy csatolt képet vagy dokumentumot néz. A `kerdes` opcionális. PDF, DOCX, XLSX, PPTX, TXT, MD, CSV és kód megy.
 - `/hirek` az Alba Regia Kar friss hírei
+- `/reactionrole add` és `/reactionrole remove` rangot köt egy reakcióhoz. Mindenki csak a saját rangja alatti rangot oszthat ki vele.
+- `/embed` embedet küld egy csatornára: leírás, cím, szín, kép
+- `/mondd` kiírja a szöveget egy csatornára
 - `@ObudAI` és egy kérdés
 
 Nehéz feladatnál fix szöveg jön, hogy nekiállt, és egy nehéz munka fut egyszerre. A rövid ping közben is választ kap.

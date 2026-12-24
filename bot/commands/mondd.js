@@ -1,5 +1,5 @@
 import { MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
-import { failHidden, guildTextChannel, logSafe, replyHidden, textChannelTypes } from "../reply.js";
+import { failHidden, guildTextChannel, logSafe, memberCanPost, replyHidden, textChannelTypes } from "../reply.js";
 
 export const monddCommand = {
   data: new SlashCommandBuilder()
@@ -40,9 +40,18 @@ export const monddCommand = {
         return;
       }
 
+      if (!memberCanPost(interaction, channel)) {
+        await replyHidden(interaction, "Arra a csatornára te sem írhatsz, így én sem írok oda helyetted.");
+        return;
+      }
+
+      const mayPingAll = channel.permissionsFor(interaction.member).has(PermissionFlagsBits.MentionEveryone);
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       try {
-        await channel.send({ content: text.slice(0, 2000) });
+        await channel.send({
+          content: text.slice(0, 2000),
+          allowedMentions: { parse: mayPingAll ? ["everyone", "roles", "users"] : ["users"] },
+        });
       } catch (err) {
         logSafe("A szöveg nem ment ki", err);
         await replyHidden(interaction, "Ide nem tudok írni. Nézd meg, hogy van-e jogom a csatornán.");

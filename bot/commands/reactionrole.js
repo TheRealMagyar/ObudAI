@@ -7,17 +7,21 @@ import {
   sameEmoji,
   sameStoredEmoji,
 } from "../discord-state.js";
-import { failHidden, guildTextChannel, logSafe, replyHidden, textChannelTypes } from "../reply.js";
+import { failHidden, guildTextChannel, logSafe, memberCanPost, replyHidden, textChannelTypes } from "../reply.js";
 
 const HIERARCHY = "A rangom alacsonyabban van, mint ez a szerep. Húzd feljebb a szereplistán, és újrapróbáljuk.";
 
-function roleBlock(me, role) {
+function roleBlock(me, role, interaction) {
   if (!role || role.id === role.guild?.id) return "Az @everyone-t nem osztom ki reakcióra.";
   if (role.managed) return "Ezt a rangot a Discord kezeli, nem tudom kiosztani.";
   if (!me) return "Nem látom a saját szerepemet ezen a szerveren.";
   if (role.position >= me.roles.highest.position) return HIERARCHY;
   if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) {
     return "Nincs meg a Rangok kezelése jogom. Add meg, aztán újra.";
+  }
+  const { guild, member } = interaction;
+  if (guild.ownerId !== interaction.user.id && role.position >= member.roles.highest.position) {
+    return "Ez a rang nem a tiéd alatt van, ezt nem oszthatod ki velem.";
   }
   return null;
 }
@@ -68,12 +72,16 @@ async function addReaction(interaction) {
     await replyHidden(interaction, "Erre a csatornára nem tudok írni. Válassz másikat.");
     return;
   }
+  if (!memberCanPost(interaction, channel)) {
+    await replyHidden(interaction, "Arra a csatornára te sem írhatsz, így én sem írok oda helyetted.");
+    return;
+  }
 
   const role = interaction.options.getRole("szerep", true);
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const me = interaction.guild.members.me ?? (await interaction.guild.members.fetchMe().catch(() => null));
-  const blocked = roleBlock(me, role);
+  const blocked = roleBlock(me, role, interaction);
   if (blocked) {
     await replyHidden(interaction, blocked);
     return;
@@ -195,6 +203,17 @@ export const reactionRoleCommand = {
       sub
         .setName("add")
         .setDescription("Új reakció-rang párost írok fel.")
+        .addStringOption((option) =>
+          option
+            .setName("emoji")
+            .setDescription("Emoji: unicode vagy <:név:azonosító>.")
+            .setMinLength(1)
+            .setMaxLength(64)
+            .setRequired(true),
+        )
+        .addRoleOption((option) =>
+          option.setName("szerep").setDescription("Ezt a rangot kapja, aki reagál.").setRequired(true),
+        )
         .addChannelOption((option) =>
           option
             .setName("csatorna")
@@ -208,30 +227,12 @@ export const reactionRoleCommand = {
             .setDescription("Meglévő üzenet azonosítója. Ha üres, új embedet küldök.")
             .setMaxLength(32)
             .setRequired(false),
-        )
-        .addStringOption((option) =>
-          option
-            .setName("emoji")
-            .setDescription("Emoji: unicode vagy <:név:azonosító>.")
-            .setMinLength(1)
-            .setMaxLength(64)
-            .setRequired(true),
-        )
-        .addRoleOption((option) =>
-          option.setName("szerep").setDescription("Ezt a rangot kapja, aki reagál.").setRequired(true),
         ),
     )
     .addSubcommand((sub) =>
       sub
         .setName("remove")
         .setDescription("Leveszek egy reakció-rang párost.")
-        .addChannelOption((option) =>
-          option
-            .setName("csatorna")
-            .setDescription("Csatorna. Ha üres, ez a csatorna.")
-            .addChannelTypes(...textChannelTypes)
-            .setRequired(false),
-        )
         .addStringOption((option) =>
           option
             .setName("uzenet")
@@ -246,6 +247,13 @@ export const reactionRoleCommand = {
             .setMinLength(1)
             .setMaxLength(64)
             .setRequired(true),
+        )
+        .addChannelOption((option) =>
+          option
+            .setName("csatorna")
+            .setDescription("Csatorna. Ha üres, ez a csatorna.")
+            .addChannelTypes(...textChannelTypes)
+            .setRequired(false),
         )
         .addRoleOption((option) =>
           option

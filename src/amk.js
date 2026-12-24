@@ -23,6 +23,10 @@ let lastError = null;
 let pending = null;
 let timer = null;
 
+function codePoint(value) {
+  return value > 0 && value <= 0x10ffff ? String.fromCodePoint(value) : " ";
+}
+
 export function htmlToText(html) {
   return String(html ?? "")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -31,12 +35,15 @@ export function htmlToText(html) {
     .replace(/<\/p>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&hellip;/gi, "…")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => codePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => codePoint(Number(dec)))
+    .replace(/&amp;/gi, "&")
     .replace(/\s+\n/g, "\n")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
@@ -56,7 +63,7 @@ function tokens(text) {
 function sentence(text) {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return "";
-  const end = clean.search(/[.!?](\s|$)/);
+  const end = clean.search(/(?<!\d)[.!?](?=\s+\p{Lu}|$)/u);
   const cut = end === -1 ? clean : clean.slice(0, end + 1);
   return cut.length > 220 ? `${cut.slice(0, 217)}...` : cut;
 }
@@ -104,16 +111,18 @@ async function refresh() {
         }
       } catch (err) {
         errors.push(err);
+        // Ami most nem jött le, abból a korábbi példány marad.
+        next.push(...docs.filter((doc) => doc.kind === resource.kind));
         console.error(`AMK ${resource.path}:`, err instanceof Error ? err.message : err);
       }
     }
-    if (next.length) {
+    if (errors.length === RESOURCES.length) {
+      lastError = errors[0];
+    } else if (next.length) {
       docs = next;
-      lastError = null;
+      lastError = errors[0] ?? null;
       console.log(`AMK index: ${docs.length} oldal`);
       saveAmkDocs(next).catch((err) => console.error("AMK mentés:", err instanceof Error ? err.message : err));
-    } else if (errors.length) {
-      lastError = errors[0];
     }
   })().finally(() => {
     pending = null;
@@ -204,12 +213,12 @@ export async function latestHeadlines(limit = 8) {
   if (!docs.length && pending) {
     await Promise.race([
       pending.catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 180_000)),
+      new Promise((resolve) => setTimeout(resolve, 20_000)),
     ]);
   }
   const items = docs
     .filter((doc) => doc.kind === "hír")
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, limit);
-  return { items, unavailable: !docs.length && Boolean(lastError) };
+  return { items, unavailable: !items.length && Boolean(lastError) };
 }
