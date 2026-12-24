@@ -4,6 +4,10 @@ import { apiBase, publicError } from "./api.js";
 import { commandsCommand, helpCommand } from "./commands/help.js";
 import { elemezdCommand } from "./commands/elemezd.js";
 import { hirekCommand } from "./commands/hirek.js";
+import { reactionRoleCommand } from "./commands/reactionrole.js";
+import { embedCommand } from "./commands/embed.js";
+import { monddCommand } from "./commands/mondd.js";
+import { handleReactionRole } from "./reaction-roles.js";
 import { handleMention } from "./mention.js";
 
 const token = process.env.DISCORD_TOKEN?.trim();
@@ -12,7 +16,7 @@ const guildId = process.env.DISCORD_GUILD_ID?.trim();
 
 if (!token) throw new Error("Hiányzik a DISCORD_TOKEN.");
 
-const commands = [helpCommand, commandsCommand, elemezdCommand, hirekCommand];
+const commands = [helpCommand, commandsCommand, elemezdCommand, hirekCommand, reactionRoleCommand, embedCommand, monddCommand];
 const byName = new Map(commands.map((command) => [command.data.name, command]));
 
 let resolvedClientId = clientId;
@@ -35,8 +39,9 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.DirectMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions,
   ],
-  partials: [Partials.Channel],
+  partials: [Partials.Channel, Partials.Message, Partials.Reaction],
 });
 
 async function nicknameAstra(readyClient) {
@@ -104,6 +109,14 @@ client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
   if (!message.mentions.has(client.user)) return;
   await handleMention(message, client);
+});
+
+client.on(Events.MessageReactionAdd, (reaction, user) => {
+  handleReactionRole(reaction, user, true);
+});
+
+client.on(Events.MessageReactionRemove, (reaction, user) => {
+  handleReactionRole(reaction, user, false);
 });
 
 client.on(Events.Error, (err) => console.error(err));

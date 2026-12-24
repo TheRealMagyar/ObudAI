@@ -73,6 +73,10 @@ function db() {
   return pool;
 }
 
+export function databaseReady() {
+  return Boolean(pool);
+}
+
 export async function loadAmkDocs() {
   if (!db()) return [];
   const [rows] = await db().query("SELECT url, kind, title, published, body FROM amk_pages");

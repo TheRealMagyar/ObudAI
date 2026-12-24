@@ -47,12 +47,17 @@ function needsAmk(prompt) {
   return AMK_HINT.test(prompt || "");
 }
 
-function decodeBase64(data) {
+function inspectBase64(data) {
   const raw = String(data || "").replace(/\s/g, "");
-  if (!raw) return null;
+  if (!raw) return { buffer: null, reason: "empty" };
   const buffer = Buffer.from(raw, "base64");
-  if (!buffer.length || buffer.length > MAX_FILE_BYTES) return null;
-  return buffer;
+  if (!buffer.length) return { buffer: null, reason: "empty" };
+  if (buffer.length > MAX_FILE_BYTES) return { buffer: null, reason: "size" };
+  return { buffer, reason: "" };
+}
+
+function decodeBase64(data) {
+  return inspectBase64(data).buffer;
 }
 
 function decodeDataUrl(url) {
@@ -379,6 +384,94 @@ export async function completeChat({ messages, model, channelId = "", author = "
     });
   if (plan.lane !== "heavy") return run();
   return withHeavy(run);
+}
+
+const SHORT_SUMMARY = 400;
+
+function filePayload(file) {
+  if (!file || typeof file !== "object" || Array.isArray(file)) return null;
+  const item = file.file && typeof file.file === "object" ? file.file : file;
+  const name = String(item.name || file.name || "fajl").slice(0, 255);
+  const contentType = String(item.mime || item.mime_type || file.mime || file.mime_type || "");
+  const found = inspectBase64(item.data || item.base64 || file.data || file.base64 || "");
+  return { name, contentType, buffer: found.buffer, reason: found.reason };
+}
+
+function rejectNote(name, reason) {
+  if (reason === "size") return `${name}: nagyobb 25 MB-nál.`;
+  if (reason === "empty") return `${name}: üres fájl.`;
+  return `${name}: nem olvasható.`;
+}
+
+export async function extractDocuments(files, { stream = false } = {}) {
+  if (stream === true) {
+    throw httpError(400, "A streamelés nincs bekapcsolva.", "invalid_request_error", "stream_unsupported");
+  }
+  if (!Array.isArray(files)) {
+    throw httpError(400, "A files mező egy lista legyen.", "invalid_request_error", "invalid_request");
+  }
+  if (files.length === 0) {
+    throw httpError(400, "Kell legalább egy fájl.", "invalid_request_error", "invalid_request");
+  }
+  const decoded = [];
+  const skipped = [];
+  for (const file of files) {
+    const payload = filePayload(file);
+    if (!payload?.buffer) {
+      skipped.push(rejectNote(payload?.name || "fájl", payload?.reason || "empty"));
+      continue;
+    }
+    const expectImage =
+      payload.contentType.toLowerCase().startsWith("image/") || /\.(png|jpe?g|gif|webp)$/i.test(payload.name);
+    decoded.push({
+      name: payload.name,
+      contentType: payload.contentType,
+      buffer: payload.buffer,
+      expectImage,
+      solving: false,
+    });
+  }
+  if (!decoded.length) {
+    throw httpError(400, "A fájlok üresek vagy nagyobbak 25 MB-nál.", "invalid_request_error", "invalid_request");
+  }
+  const fresh = await gatherBuffers(decoded);
+  const extracted = (fresh.texts || [])
+    .filter((part) => part?.text?.trim())
+    .map((part) => ({ name: part.name || "dokumentum", text: part.text.trim() }));
+  const notes = [...skipped, ...(fresh.notes || [])];
+  for (const image of fresh.images || []) {
+    notes.push(`${image.name || "kép"}: kép, szöveget nem vettem ki belőle.`);
+  }
+  return {
+    text: extracted.map((part) => `Fájl: ${part.name}\n${part.text}`).join("\n\n"),
+    notes,
+    files: extracted,
+  };
+}
+
+export async function summarizeText({ text, instruction, stream = false } = {}) {
+  if (stream === true) {
+    throw httpError(400, "A streamelés nincs bekapcsolva.", "invalid_request_error", "stream_unsupported");
+  }
+  if (typeof text !== "string" || !text.trim()) {
+    throw httpError(400, "A text mező kötelező.", "invalid_request_error", "invalid_request");
+  }
+  if (instruction != null && typeof instruction !== "string") {
+    throw httpError(400, "Az instruction mező szöveg legyen.", "invalid_request_error", "invalid_request");
+  }
+  const trimmed = text.trim();
+  if (trimmed.length <= SHORT_SUMMARY) {
+    return { summary: trimmed, model: null, task: null };
+  }
+  const ask =
+    typeof instruction === "string" && instruction.trim()
+      ? instruction.trim()
+      : "Foglald össze az alábbi szöveget. A neveket, számokat és dátumokat tartsd meg.";
+  const result = await completeChat({
+    messages: [{ role: "user", content: `${ask}\n\nSzöveg:\n${trimmed}` }],
+    model: "obudai",
+  });
+  return { summary: result.answer || "", model: result.model, task: result.task };
 }
 
 function messagesFromLegacy({ prompt = "", context = "", files = [] } = {}) {

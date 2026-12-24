@@ -22,6 +22,18 @@ export const helpEmbed = () =>
         value: "Az Alba Regia Kar legfrissebb hírei az amk.uni-obuda.hu oldalról.",
       },
       {
+        name: "/reactionrole",
+        value: "Reakcióra rangot adok, leveszed, viszem is. A szerepem legyen a rang felett.",
+      },
+      {
+        name: "/embed",
+        value: "Embedet küldök a csatornára. Cím, szín és kép jöhet, a leírás kötelező.",
+      },
+      {
+        name: "/mondd",
+        value: "Kimondom a szöveged. Közleménynek jó, csevegésnek nem.",
+      },
+      {
         name: "Ha megemlítesz",
         value:
           "A tagelés szövegét olvasom, és azt, amire válaszoltál. A felette lévő beszélgetést és fájlokat csak akkor, ha kéred, vagy ha nincs külön kérdés. Kari kérdésnél az AMK oldalról válaszolok, linkkel.",

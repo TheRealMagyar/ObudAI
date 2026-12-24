@@ -85,30 +85,212 @@ Nehéz feladatnál fix szöveg jön, hogy nekiállt, és egy nehéz munka fut eg
 
 ## API
 
-Minden válaszon van `X-Request-Id`. A hiba alakja `{ "error": { "message", "type", "code" } }`. A `stream: true` 400-at ad.
+Az API a `http://127.0.0.1:8787` címen figyel, ha az `API_PORT` mást nem mond. A bot a route-ot, a chatet és a híreket hívja. Minden válaszon ott a `X-Request-Id`.
 
-Döntés, nehéz modell nélkül:
+A hiba mindig egy objektum:
+
+```json
+{ "error": { "message": "Kell egy üzenet vagy egy csatolmány.", "type": "invalid_request_error", "code": "invalid_request" } }
+```
+
+Hitelesítés: `Authorization: Bearer` és a token. A token az `OBUDAI_API_KEY`, vagy egy kulcs, amit a `POST /v1/keys` egyszer visszaad. Ha az `OBUDAI_API_KEY` üres, a loopback hívás kulcs nélkül bemegy, így a bot is. Ha a kulcs megvan, a helyi hívás is kéri. Kulcsonként percenként 60 kérés, utána 429, `rate_limit_exceeded`, és `Retry-After`. A kulcs nélküli loopback hívás nincs ebben a keretben.
+
+A `stream: true` 400, `stream_unsupported`. Nehéz feladatból egy fut, a következő megvárja a sorát, a harmadik 429, `queue_full`. A `POST /v1/route` és a `POST /v1/extract` nem foglal nehéz helyet. A hosszú `POST /v1/summarize` és a `POST /v1/chat/completions` igen, ha a router nehéz sávot választ.
+
+A `GET /v1` ugyanezt a listát adja, titok nélkül.
+
+### GET `/health`
+
+A folyamat él-e. Kulcs nélkül is megy.
+
+Kérés: nincs törzs.
+
+Válasz: `{ "ok": true }`.
+
+### GET `/v1`
+
+A nyilvános útvonalak, hogy egy kliens felfedezze őket.
+
+Kérés: nincs törzs.
+
+Válasz: `service` az `ObudAI`, `routes` lista. Minden elem `method`, `path`, `purpose`.
+
+```json
+{
+  "service": "ObudAI",
+  "routes": [
+    { "method": "GET", "path": "/health", "purpose": "A folyamat él-e." },
+    { "method": "POST", "path": "/v1/chat/completions", "purpose": "Végigvárja a választ." }
+  ]
+}
+```
+
+### GET `/v1/models`
+
+A választható modellek. Az első azonosító az `obudai`, utána a Flash, a közepes, a látó, a két kódoló és a hosszú szöveg modellje.
+
+Kérés: nincs törzs.
+
+Válasz: OpenAI lista, `object` a `list`, `data` elemei `{ "id", "object": "model", "owned_by": "obudai" }`.
+
+### POST `/v1/route`
+
+A Flash megnézi a kérést, és megmondja, hova menne. Nehéz modell nem fut.
+
+Kérés:
+
+```json
+{
+  "model": "obudai",
+  "messages": [
+    { "role": "user", "content": "írj egy python függvényt" }
+  ]
+}
+```
+
+Windows cmd:
 
 ```
 curl http://127.0.0.1:8787/v1/route ^
+  -H "Authorization: Bearer KULCS" ^
   -H "Content-Type: application/json" ^
   -d "{\"model\":\"obudai\",\"messages\":[{\"role\":\"user\",\"content\":\"írj egy python függvényt\"}]}"
 ```
 
-A válaszban `task`, `model`, `lane`, `fallback` és `reason` van.
+A `KULCS` az `OBUDAI_API_KEY` vagy egy `POST /v1/keys` kulcs. Loopbacken, üres admin kulccsal, a fejléc elhagyható.
 
-Kész válasz:
+Válasz: `task`, `model`, `lane` (`fast` vagy `heavy`), `fallback`, `reason`, `source` (`inspector`, `signals` vagy `request`). A `steps` a lépések és a modelljük. `model: "obudai"` vagy üres mező a döntést kéri. Egy konkrét modellazonosító úgy megy tovább, ahogy küldted, `source` akkor `request`.
+
+### POST `/v1/chat/completions`
+
+Végigvárja a kész választ. Ugyanaz a router, mint a `/v1/route`.
+
+Kérés:
+
+```json
+{
+  "model": "obudai",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "Mi van a csatolmányban?" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+        { "type": "file", "name": "jegyzet.txt", "mime": "text/plain", "data": "SGVsbG8=" }
+      ]
+    }
+  ]
+}
+```
+
+A kép OpenAI `image_url` rész, a dokumentum `file` rész: `name`, `mime`, `data` (base64). Egy fájl legfeljebb 25 MB, a teljes kérés 40 MB. Opcionális `channelId` és `author`. Ha van `channelId`, a kör bekerül a csatorna emlékezetébe. `author` nélkül a név `valaki`.
+
+Windows cmd:
 
 ```
 curl http://127.0.0.1:8787/v1/chat/completions ^
+  -H "Authorization: Bearer KULCS" ^
   -H "Content-Type: application/json" ^
   -d "{\"model\":\"obudai\",\"messages\":[{\"role\":\"user\",\"content\":\"szia\"}]}"
 ```
 
-A szöveg a `choices[0].message.content` mezőben van, a `model` az, amelyik tényleg válaszolt. Kép OpenAI `image_url` részként megy, dokumentum `file` részként: `{ "name", "mime", "data" }`, a `data` base64. A hívás megvárja a választ. Nehéz feladatból egy fut, a következő kivárja, a harmadik 429.
+Válasz: a szöveg a `choices[0].message.content` mezőben van. A `model` az, amelyik tényleg válaszolt. Mellette `task`, `lane`, `reason`, `fallback`, `source`, és ha készült vázlat, `outline`. Az `id`, `object`, `created` és a `finish_reason` az OpenAI alak.
 
-A modelllista: `GET /v1/models`. Az első azonosító az `obudai`, utána a hat modell.
+### POST `/v1/answer`
 
-A régi `POST /v1/answer` még megy: `prompt`, opcionális `context` és `files` (`name`, `mime`, `base64`). Ugyanaz a router dönt.
+A régi hívás. Ugyanaz a router és ugyanaz a sor, mint a chat.
 
-A `GET /v1/news` a kari híreket adja, ezt használja a `/hirek`.
+Kérés:
+
+```json
+{
+  "prompt": "Miről szól a jegyzet?",
+  "context": "Előzmény egy mondatban.",
+  "files": [
+    { "name": "jegyzet.txt", "mime": "text/plain", "base64": "SGVsbG8=" }
+  ]
+}
+```
+
+A `context` elhagyható. A fájl `name`, `mime`, és `base64` vagy `data`. Képnél a mime `image/`-vel kezdődik.
+
+Válasz: `answer` a szöveg. `model`, `task`, `kind` (ugyanaz, mint a `task`), `lane`, `reason`, `fallback`, `source`, `outline`.
+
+### POST `/v1/extract`
+
+Kiveszi a fájlok szövegét. Modell nem fut, válasz sem készül.
+
+Kérés:
+
+```json
+{
+  "files": [
+    { "name": "jegyzet.txt", "mime": "text/plain", "data": "SGVsbG8gQXN0cmE=" }
+  ]
+}
+```
+
+Ugyanaz a fájlalak, mint a chatnél: `name`, `mime`, `data` vagy `base64`. A méret is ugyanaz, 25 MB fájlonként, 40 MB a kérés. Négynél több fájlból az első négy kerül feldolgozásra, a többi a `notes` mezőbe kerül. Üres `files` lista 400. Ha egy fájl sem olvasható, mert üres vagy nagyobb 25 MB-nál, a válasz szintén 400.
+
+Válasz: `text` a kiolvasott szöveg, fájlnévvel. `files` tömb, elemei `{ "name", "text" }`. `notes` a megjegyzések: kihagyott fájl, ismeretlen típus, vagy kép, amiből szöveg nem készült. PDF, DOCX, XLSX, PPTX, sima szöveg és kód megy. Képből szöveg nem lesz.
+
+### POST `/v1/summarize`
+
+Rövid szöveget modell nélkül ad vissza. A hosszabbat az eddigi router foglalja össze, a kérés modellje `obudai`.
+
+Kérés:
+
+```json
+{
+  "text": "Hosszú jegyzet, amit össze kell foglalni. A nevek és a számok maradjanak.",
+  "instruction": "Három mondatban."
+}
+```
+
+Az `instruction` elhagyható. Ha a `text` levágva legfeljebb 400 karakter, a `summary` maga a levágott szöveg, modell nem fut, az `instruction` sem. Üres `text` 400.
+
+Válasz: `summary`, `model`, `task`. Rövid szövegnél a `model` és a `task` `null`. Hosszúnál a `model` az, amelyik válaszolt, a `task` a router döntése. Ha a sáv nehéz, ez is a chat sorába áll.
+
+### GET `/v1/memory`
+
+A csatornára elmentett körök. A bot ide ír, ha a chat `channelId`-val ment.
+
+A mezők a queryben mennek, törzs nincs:
+
+```json
+{ "channelId": "123456789012345678", "q": "zh", "limit": 8 }
+```
+
+Hívás: `GET /v1/memory?channelId=123456789012345678&q=zh&limit=8`
+
+A `channelId` kötelező, hiányában 400. A `q` szavakra szűr. A legfeljebb három karakteres szavak kimaradnak. Ha így nem marad szó, a legutóbbi körök jönnek. A `limit` alapból 8, legfeljebb 20. MySQL nélkül 503, `memory_unavailable`.
+
+Válasz:
+
+```json
+{
+  "items": [
+    { "author": "Anna", "body": "A ZH kedden van." }
+  ]
+}
+```
+
+### GET `/v1/news`
+
+A kari hírek. Ezt hívja a `/hirek`.
+
+Kérés: nincs törzs.
+
+Válasz: `items` a hírek (`title`, `url`, `date`, `text`, `kind`), és `unavailable`, ha a lista üres és a letöltés hibázott.
+
+### POST `/v1/keys`
+
+Új hívókulcs. Csak az `OBUDAI_API_KEY` hívhatja. A titok a válaszban egyszer látszik, MySQL-ben a hash marad. MySQL nélkül 503, `keys_unavailable`.
+
+Kérés:
+
+```json
+{ "label": "jegyzet" }
+```
+
+Válasz, 201: `id`, `key`, `label`. A `key` `obud_` előtagú. Ezt tedd a következő hívások `Bearer` fejlécébe. A szerver többé nem mutatja meg.

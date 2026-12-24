@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { latestHeadlines, startAmk } from "../src/amk.js";
-import { completeChat, httpError, planChat, submitAnswer } from "../src/answer.js";
-import { findApiKey, initDb, saveApiKey } from "../src/db.js";
+import { completeChat, extractDocuments, httpError, planChat, submitAnswer, summarizeText } from "../src/answer.js";
+import { databaseReady, findApiKey, initDb, recallMessages, saveApiKey } from "../src/db.js";
 import { publicError } from "../src/genai.js";
 import { describeRoute, listRouterModels } from "../src/router.js";
 
@@ -11,6 +11,26 @@ const host = (process.env.API_HOST || "127.0.0.1").trim() || "127.0.0.1";
 const adminKey = process.env.OBUDAI_API_KEY?.trim() || "";
 const BODY_LIMIT = 40 * 1024 * 1024;
 const RATE_LIMIT = 60;
+const ROUTE_INDEX = [
+  { method: "GET", path: "/health", purpose: "A folyamat él-e." },
+  { method: "GET", path: "/v1", purpose: "A nyilvános útvonalak listája." },
+  { method: "GET", path: "/v1/models", purpose: "Modelllista. Az első azonosító az obudai." },
+  { method: "POST", path: "/v1/route", purpose: "A Flash megnézi a kérést, nehéz modell nélkül." },
+  { method: "POST", path: "/v1/chat/completions", purpose: "Végigvárja a választ." },
+  { method: "POST", path: "/v1/answer", purpose: "Régi promptos hívás, ugyanaz a router." },
+  { method: "POST", path: "/v1/extract", purpose: "Fájlból szöveg és megjegyzés, modell nélkül." },
+  { method: "POST", path: "/v1/summarize", purpose: "Rövid szöveget vág, a hosszabbat a router foglalja össze." },
+  { method: "GET", path: "/v1/memory", purpose: "Csatorna emlékezet: author és body." },
+  { method: "GET", path: "/v1/news", purpose: "A kari hírek." },
+  { method: "POST", path: "/v1/keys", purpose: "Admin kulccsal új hívókulcs. A titok egyszer látszik." },
+];
+
+function memoryLimit(value) {
+  if (value == null || String(value).trim() === "") return 8;
+  const parsed = Number(String(value).trim());
+  if (!Number.isFinite(parsed)) return 8;
+  return Math.min(20, Math.max(1, Math.trunc(parsed)));
+}
 
 function hostIsLoopback(value) {
   return value === "127.0.0.1" || value === "localhost" || value === "::1";
@@ -201,6 +221,11 @@ const server = createServer(async (req, res) => {
       }
     }
 
+    if (req.method === "GET" && path === "/v1") {
+      sendJson(res, 200, { service: "ObudAI", routes: ROUTE_INDEX });
+      return;
+    }
+
     if (req.method === "GET" && path === "/v1/models") {
       sendJson(res, 200, { object: "list", data: listRouterModels() });
       return;
@@ -208,6 +233,27 @@ const server = createServer(async (req, res) => {
 
     if (req.method === "GET" && path === "/v1/news") {
       sendJson(res, 200, await latestHeadlines(8));
+      return;
+    }
+
+    if (req.method === "GET" && path === "/v1/memory") {
+      const channelId = (url.searchParams.get("channelId") || "").trim();
+      if (!channelId) {
+        sendError(res, 400, "A channelId kötelező.", "invalid_request_error", "invalid_request");
+        return;
+      }
+      if (!databaseReady()) {
+        sendError(res, 503, "A MySQL nincs beállítva, az emlékezet nem elérhető.", "server_error", "memory_unavailable");
+        return;
+      }
+      const rows = await recallMessages(
+        channelId.slice(0, 32),
+        url.searchParams.get("q") || "",
+        memoryLimit(url.searchParams.get("limit")),
+      );
+      sendJson(res, 200, {
+        items: rows.map((row) => ({ author: row.author, body: row.body })),
+      });
       return;
     }
 
@@ -246,6 +292,18 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req);
       const result = await submitAnswer(body);
       sendJson(res, result.statusCode, result.body);
+      return;
+    }
+
+    if (req.method === "POST" && path === "/v1/extract") {
+      const body = await readJson(req);
+      sendJson(res, 200, await extractDocuments(body.files, { stream: body.stream }));
+      return;
+    }
+
+    if (req.method === "POST" && path === "/v1/summarize") {
+      const body = await readJson(req);
+      sendJson(res, 200, await summarizeText({ text: body.text, instruction: body.instruction, stream: body.stream }));
       return;
     }
 
