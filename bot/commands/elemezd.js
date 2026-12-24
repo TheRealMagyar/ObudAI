@@ -1,17 +1,7 @@
 import { SlashCommandBuilder } from "discord.js";
 import { buildReplies, sendPayloads } from "../../src/format.js";
+import { fetchFiles } from "../files.js";
 import { busyText, chatMessages, errorText, postChat, postRoute, publicError } from "../api.js";
-
-async function downloadAttachment(attachment) {
-  const response = await fetch(attachment.url, { signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) throw new Error("A letöltés sikertelen.");
-  const buffer = Buffer.from(await response.arrayBuffer());
-  return {
-    name: attachment.name || "dokumentum",
-    mime: attachment.contentType || "",
-    base64: buffer.toString("base64"),
-  };
-}
 
 export const elemezdCommand = {
   data: new SlashCommandBuilder()
@@ -33,11 +23,23 @@ export const elemezdCommand = {
   async execute(interaction) {
     await interaction.deferReply();
 
+    let acked = false;
     try {
       const attachment = interaction.options.getAttachment("fajl", true);
       const question = interaction.options.getString("kerdes")?.trim() || "Foglald össze és elemezd a fájl lényegét.";
-      const file = await downloadAttachment(attachment);
-      const messages = chatMessages({ text: question, files: [file] });
+      const { files, notes } = await fetchFiles([
+        {
+          url: attachment.url,
+          name: attachment.name || "dokumentum",
+          mime: attachment.contentType || "",
+          size: attachment.size || 0,
+        },
+      ]);
+      if (!files.length) {
+        await interaction.editReply({ content: `Nem sikerült elemezni. ${notes.join(" ")}` });
+        return;
+      }
+      const messages = chatMessages({ text: question, files });
       const route = await postRoute({ model: "obudai", messages });
       if (route.status === 429) {
         await interaction.editReply({ content: busyText(route.body) });
@@ -47,7 +49,7 @@ export const elemezdCommand = {
         await interaction.editReply({ content: `Nem sikerült elemezni: ${errorText(route.body)}` });
         return;
       }
-      const acked = route.body.lane === "heavy";
+      acked = route.body.lane === "heavy";
       if (acked) {
         const name = attachment.name || "dokumentum";
         await interaction.editReply({ content: `Megvan. Nekiállok: ${name}` });
@@ -84,9 +86,8 @@ export const elemezdCommand = {
     } catch (err) {
       console.error(err);
       const payload = { content: `Nem sikerült elemezni: ${publicError(err)}` };
-      if (interaction.replied) await interaction.followUp(payload);
-      else if (interaction.deferred) await interaction.editReply(payload);
-      else await interaction.reply(payload);
+      if (acked) await interaction.followUp(payload);
+      else await interaction.editReply(payload);
     }
   },
 };

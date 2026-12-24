@@ -113,12 +113,14 @@ function readBody(req) {
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > BODY_LIMIT) {
-        reject(httpError(413, "A kérés túl nagy.", "invalid_request_error", "request_too_large"));
-        req.destroy();
+      if (size <= BODY_LIMIT) {
+        chunks.push(chunk);
         return;
       }
-      chunks.push(chunk);
+      // A maradékot eldobjuk, de végigolvassuk, különben a kliens a 413 helyett megszakadt kapcsolatot lát.
+      chunks.length = 0;
+      reject(httpError(413, "A kérés túl nagy, legfeljebb 40 MB lehet.", "invalid_request_error", "request_too_large"));
+      if (size > BODY_LIMIT * 4) req.destroy();
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
@@ -195,10 +197,22 @@ function completionBody(result) {
   };
 }
 
+function requestUrl(raw) {
+  try {
+    return new URL(raw || "/", "http://127.0.0.1");
+  } catch {
+    return new URL("http://127.0.0.1/");
+  }
+}
+
 const server = createServer(async (req, res) => {
   res.requestId = randomUUID();
-  const url = new URL(req.url || "/", "http://127.0.0.1");
+  const url = requestUrl(req.url);
   const path = url.pathname;
+  const closed = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) closed.abort();
+  });
 
   try {
     if (req.method === "GET" && path === "/health") {
@@ -283,6 +297,7 @@ const server = createServer(async (req, res) => {
         model: body.model,
         channelId: typeof body.channelId === "string" ? body.channelId : "",
         author: typeof body.author === "string" ? body.author : "",
+        signal: closed.signal,
       });
       sendJson(res, 200, completionBody(result));
       return;
@@ -290,7 +305,7 @@ const server = createServer(async (req, res) => {
 
     if (req.method === "POST" && path === "/v1/answer") {
       const body = await readJson(req);
-      const result = await submitAnswer(body);
+      const result = await submitAnswer(body, closed.signal);
       sendJson(res, result.statusCode, result.body);
       return;
     }
@@ -303,7 +318,7 @@ const server = createServer(async (req, res) => {
 
     if (req.method === "POST" && path === "/v1/summarize") {
       const body = await readJson(req);
-      sendJson(res, 200, await summarizeText({ text: body.text, instruction: body.instruction, stream: body.stream }));
+      sendJson(res, 200, await summarizeText({ text: body.text, instruction: body.instruction, stream: body.stream, signal: closed.signal }));
       return;
     }
 
@@ -327,8 +342,12 @@ server.requestTimeout = 0;
 server.timeout = 0;
 server.headersTimeout = 60_000;
 
-await initDb().catch((err) => console.error("MySQL:", err instanceof Error ? err.message : err));
+await initDb();
 startAmk();
+server.on("error", (err) => {
+  console.error(err.code === "EADDRINUSE" ? `A ${port}-es port foglalt. Már fut egy ObudAI API?` : err);
+  process.exit(1);
+});
 server.listen(port, host, () => {
   console.log(`ObudAI API figyel: http://${host}:${port}`);
 });

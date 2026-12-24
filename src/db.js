@@ -19,12 +19,26 @@ export function hashSecret(value) {
   return createHash("sha256").update(String(value)).digest("hex");
 }
 
+const RETRY_MS = 60_000;
+
 export async function initDb() {
   if (!configured()) {
     console.log("MySQL nincs beállítva, a bot memória nélkül fut.");
     return false;
   }
-  pool = mysql.createPool({
+  try {
+    pool = await connect();
+    console.log("MySQL kész.");
+    return true;
+  } catch (err) {
+    console.error("MySQL:", err instanceof Error ? err.message || err.code : err, "Egy perc múlva újrapróbálom.");
+    setTimeout(initDb, RETRY_MS).unref();
+    return false;
+  }
+}
+
+async function connect() {
+  const next = mysql.createPool({
     host: process.env.MYSQL_HOST,
     port: Number(process.env.MYSQL_PORT || 3306),
     user: process.env.MYSQL_USER,
@@ -35,38 +49,42 @@ export async function initDb() {
     connectTimeout: 10_000,
     charset: "utf8mb4",
   });
-  await pool.query(`CREATE TABLE IF NOT EXISTS amk_pages (
-    url_hash CHAR(64) PRIMARY KEY,
-    url VARCHAR(1024) NOT NULL,
-    kind VARCHAR(32) NOT NULL,
-    title VARCHAR(512) NOT NULL,
-    published VARCHAR(40) NOT NULL,
-    body MEDIUMTEXT,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS file_cache (
-    url_hash CHAR(64) PRIMARY KEY,
-    file_name VARCHAR(255) NOT NULL,
-    summary MEDIUMTEXT,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS channel_memory (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    channel_id VARCHAR(32) NOT NULL,
-    author VARCHAR(80) NOT NULL,
-    body TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    KEY channel_recent (channel_id, id)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS api_keys (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    key_hash CHAR(64) NOT NULL,
-    label VARCHAR(80) NOT NULL DEFAULT '',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uniq_api_key_hash (key_hash)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-  console.log("MySQL kész.");
-  return true;
+  try {
+    await next.query(`CREATE TABLE IF NOT EXISTS amk_pages (
+      url_hash CHAR(64) PRIMARY KEY,
+      url VARCHAR(1024) NOT NULL,
+      kind VARCHAR(32) NOT NULL,
+      title VARCHAR(512) NOT NULL,
+      published VARCHAR(40) NOT NULL,
+      body MEDIUMTEXT,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await next.query(`CREATE TABLE IF NOT EXISTS file_cache (
+      url_hash CHAR(64) PRIMARY KEY,
+      file_name VARCHAR(255) NOT NULL,
+      summary MEDIUMTEXT,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await next.query(`CREATE TABLE IF NOT EXISTS channel_memory (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      channel_id VARCHAR(32) NOT NULL,
+      author VARCHAR(80) NOT NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      KEY channel_recent (channel_id, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    await next.query(`CREATE TABLE IF NOT EXISTS api_keys (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      key_hash CHAR(64) NOT NULL,
+      label VARCHAR(80) NOT NULL DEFAULT '',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uniq_api_key_hash (key_hash)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  } catch (err) {
+    await next.end().catch(() => {});
+    throw err;
+  }
+  return next;
 }
 
 function db() {

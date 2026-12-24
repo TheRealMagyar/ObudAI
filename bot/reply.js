@@ -1,4 +1,4 @@
-import { ChannelType, MessageFlags } from "discord.js";
+import { ChannelType, MessageFlags, PermissionFlagsBits } from "discord.js";
 import { publicError } from "./api.js";
 
 export const textChannelTypes = [
@@ -13,6 +13,13 @@ export function guildTextChannel(interaction) {
   const channel = chosen ?? interaction.channel;
   if (!channel || channel.isDMBased?.() || !channel.isTextBased?.()) return null;
   return channel;
+}
+
+export function memberCanPost(interaction, channel) {
+  const permissions = channel.permissionsFor?.(interaction.member);
+  if (!permissions) return false;
+  const send = channel.isThread?.() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages;
+  return permissions.has([PermissionFlagsBits.ViewChannel, send]);
 }
 
 export function logSafe(prefix, err) {

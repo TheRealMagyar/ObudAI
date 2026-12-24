@@ -2,18 +2,16 @@ import mammoth from "mammoth";
 import { PDFParse } from "pdf-parse";
 import JSZip from "jszip";
 import sharp from "sharp";
-import * as XLSX from "xlsx";
+import * as XLSX from "@e965/xlsx";
 import { contentHash, getCachedFile, saveCachedFile } from "./db.js";
 
-const DOWNLOAD_MS = 60_000;
 const PARSE_MS = 120_000;
 const STAGE_MS = 240_000;
 const MAX_FILES = 4;
 const MAX_IMAGES = 6;
-const MAX_BYTES = 25 * 1024 * 1024;
 const IMAGE_BYTES = 8 * 1024 * 1024;
 const CHUNK = 24_000;
-const MAX_CHUNKS = 4;
+const MAX_CHUNKS = 6;
 
 const TEXT_EXT = new Set([
   "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "js", "mjs", "cjs",
@@ -41,18 +39,19 @@ export function withTimeout(promise, ms, label) {
 
 async function shrinkImage(buffer, mime) {
   try {
-    const out = await sharp(buffer, { animated: false, limitInputPixels: 20_000_000 })
+    const data = await sharp(buffer, { animated: false, limitInputPixels: 120_000_000 })
       .rotate()
-      .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true })
-      .jpeg({ quality: 68, mozjpeg: true })
+      .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#ffffff" })
+      .jpeg({ quality: 82, mozjpeg: true })
       .toBuffer();
-    if (out.length > 0 && out.length < buffer.length) return { data: out, mime: "image/jpeg" };
-    return { data: buffer, mime };
+    return { data, mime: "image/jpeg" };
   } catch (err) {
     console.error("Kép kicsinyítés:", err instanceof Error ? err.message : err);
     return { data: buffer, mime };
   }
 }
+
 function extension(name) {
   const base = String(name ?? "").split(/[/\\]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
@@ -99,14 +98,6 @@ function imageFromName(name, contentType) {
   return "";
 }
 
-async function download(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_MS) });
-  if (!response.ok) throw new Error("A letöltés sikertelen.");
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > MAX_BYTES) throw new Error("A fájl nagyobb 25 MB-nál.");
-  return buffer;
-}
-
 async function readPdf(buffer) {
   const parser = new PDFParse({ data: new Uint8Array(buffer) });
   let pageNote = "";
@@ -128,7 +119,7 @@ async function readPdf(buffer) {
     if (text.length >= 40) return { text, images: [], note: pageNote };
     try {
       const shot = await withTimeout(
-        parser.getScreenshot({ first: 3, imageBuffer: true, scale: 1 }),
+        parser.getScreenshot({ first: 3, imageBuffer: true, scale: 2 }),
         PARSE_MS,
         "PDF-oldal",
       );
@@ -136,8 +127,7 @@ async function readPdf(buffer) {
       for (const page of shot.pages ?? []) {
         if (!page.data?.byteLength) continue;
         images.push({
-          mime: "image/jpeg",
-          data: (await shrinkImage(Buffer.from(page.data), "image/png")).data,
+          ...(await shrinkImage(Buffer.from(page.data), "image/png")),
           name: `oldal-${page.pageNumber}.jpg`,
         });
         if (images.length === 3) break;
@@ -162,9 +152,9 @@ async function readDocx(buffer) {
 function readSheet(buffer) {
   const book = XLSX.read(buffer, { type: "buffer" });
   return book.SheetNames.map((name) => {
-    const csv = XLSX.utils.sheet_to_csv(book.Sheets[name] || {});
-    return `# ${name}\n${csv}`;
-  }).join("\n\n").trim();
+    const csv = XLSX.utils.sheet_to_csv(book.Sheets[name] || {}, { blankrows: false }).trim();
+    return csv ? `# ${name}\n${csv}` : "";
+  }).filter(Boolean).join("\n\n").trim();
 }
 
 async function readPptx(buffer) {
@@ -177,23 +167,35 @@ async function readPptx(buffer) {
     const xml = await zip.files[name].async("string");
     const bits = [...xml.matchAll(/<a:t[^>]*>([^<]*)<\/a:t>/g)].map((match) =>
       match[1]
-        .replace(/&amp;/g, "&")
         .replace(/&lt;/g, "<")
         .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, '"'),
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, "&"),
     );
     if (bits.length) slides.push(bits.join(" "));
   }
   return slides.map((slide, index) => `Dia ${index + 1}: ${slide}`).join("\n");
 }
 
+// A régi magyar szövegfájlok gyakran Windows-1250 kódolásúak.
+export function decodeText(buffer) {
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    text = new TextDecoder("windows-1250").decode(buffer);
+  }
+  return text.replace(/^\uFEFF/, "").replace(/\u0000/g, "").trim();
+}
+
 export async function readBuffer(name, buffer, contentType = "", expectImage = false) {
   const sniffed = sniffImage(buffer);
   if (sniffed) {
-    if (buffer.length > IMAGE_BYTES) {
+    const small = await shrinkImage(buffer, sniffed);
+    if (small.data.length > IMAGE_BYTES) {
       return { text: "", images: [], note: `${name}: a kép nagyobb 8 MB-nál, a látó modellnek nem küldtem el.` };
     }
-    const small = await shrinkImage(buffer, sniffed);
     return { text: "", images: [{ mime: small.mime, data: small.data, name }], note: "" };
   }
   if (expectImage || imageFromName(name, contentType).startsWith("image/")) {
@@ -229,7 +231,7 @@ export async function readBuffer(name, buffer, contentType = "", expectImage = f
       return { text: "", images: [], note: `${name}: a régi .doc formátumot nem tudom olvasni. Mentsd DOCX-be vagy PDF-be.` };
     }
     if (TEXT_EXT.has(ext) || type.startsWith("text/") || looksLikeText(buffer)) {
-      return { text: buffer.toString("utf8").replace(/^\uFEFF/, "").replace(/\u0000/g, "").trim(), images: [], note: "" };
+      return { text: decodeText(buffer), images: [], note: "" };
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -241,10 +243,6 @@ export async function readBuffer(name, buffer, contentType = "", expectImage = f
 }
 
 export async function gatherBuffers(files) {
-  return gatherFiles(files);
-}
-
-export async function gatherFiles(files) {
   const texts = [];
   const images = [];
   const notes = [];
@@ -261,7 +259,7 @@ export async function gatherFiles(files) {
       continue;
     }
     try {
-      const buffer = file.buffer ?? (file.url ? await download(file.url) : null);
+      const { buffer } = file;
       if (!buffer) throw new Error("Nincs fájltartalom.");
       const hash = contentHash(buffer);
       const imageFile = Boolean(file.expectImage) || /\.(png|jpe?g|webp|gif)$/i.test(file.name || "");
@@ -298,128 +296,49 @@ export async function gatherFiles(files) {
   return { texts, images, notes };
 }
 
-function filesFromMessage(message) {
-  if (!message) return [];
-  const files = [];
-  for (const attachment of message.attachments?.values?.() ?? []) {
-    files.push({
-      name: attachment.name || "csatolmany",
-      url: attachment.url,
-      contentType: attachment.contentType || "",
-    });
-  }
-  for (const embed of message.embeds ?? []) {
-    const url = embed.image?.url || embed.thumbnail?.url;
-    if (!url) continue;
-    files.push({
-      name: embed.title || "beagyazott-kep",
-      url,
-      contentType: embed.image?.contentType || "",
-      expectImage: true,
-    });
-  }
-  return files;
+async function condenseChunk(chunk, index, count, question, chat, limit) {
+  const text = await chat(
+    [
+      {
+        role: "system",
+        content: [
+          `Egy hosszú dokumentum ${index + 1}/${count}. részét kapod. Írd ki belőle, ami a kérdéshez kell, legfeljebb ${limit} karakterben.`,
+          "A feladatok szövegét, a neveket, számokat, dátumokat és helyszíneket szó szerint őrizd meg.",
+          "Ne válaszold meg a kérdést, és ne oldd meg a feladatokat.",
+        ].join("\n"),
+      },
+      { role: "user", content: `Kérdés: ${question || "Miről szól?"}\n\n${chunk}` },
+    ],
+    { timeoutMs: 45_000 },
+  );
+  return text.slice(0, limit * 2);
 }
 
-export function listFiles(messages) {
-  const files = [];
-  const seen = new Set();
-  for (const message of messages) {
-    for (const file of filesFromMessage(message)) {
-      if (!file.url || seen.has(file.url)) continue;
-      seen.add(file.url);
-      files.push(file);
-    }
-  }
-  return files;
-}
-
-export async function gatherFromMessages(messages) {
-  return gatherFiles(listFiles(messages));
-}
-
-export async function compactDocuments(parts, question, chat) {
+export async function compactDocuments(parts, question, chat, limit = 24_000) {
   const combined = parts
     .filter((part) => part?.text?.trim())
     .map((part) => `Fájl: ${part.name}\n${part.text.trim()}`)
     .join("\n\n");
-  if (!combined) return { text: "", note: "" };
-  if (combined.length <= 12_000) return { text: combined, note: "" };
-
-  try {
-    const summary = await chat(
-      [
-        {
-          role: "system",
-          content: "Tömörítsd a dokumentumot magyarul, legfeljebb 900 karakterre. Csak azt hagyd meg, ami a kérdéshez kell. A neveket, számokat, dátumokat és helyszíneket pontosan őrizd meg.",
-        },
-        { role: "user", content: `Kérdés: ${question || "Miről szól?"}\n\n${combined.slice(0, 24_000)}` },
-      ],
-      { timeoutMs: 25_000 },
-    );
-    return { text: summary.slice(0, 1200), note: "A hosszú csatolmányt a kérdéshez tömörítettem." };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      text: combined.slice(0, 12_000),
-      note: `A tömörítés nem készült el, az elejét használom: ${message}`,
-    };
-  }
-}
-
-export async function condenseDocuments(parts, chat) {
-  const combined = parts
-    .filter((part) => part?.text?.trim())
-    .map((part) => `Fájl: ${part.name}\n${part.text.trim()}`)
-    .join("\n\n");
-  if (!combined) return { text: "", note: "" };
-  if (combined.length <= CHUNK) return { text: combined, note: "" };
+  if (combined.length <= limit) return { text: combined, note: "" };
 
   const chunks = [];
   for (let index = 0; index < combined.length && chunks.length < MAX_CHUNKS; index += CHUNK) {
     chunks.push(combined.slice(index, index + CHUNK));
   }
-  const omitted = combined.length > CHUNK * MAX_CHUNKS;
-  let summary = "";
-  const started = Date.now();
-  for (let index = 0; index < chunks.length; index += 1) {
-    if (Date.now() - started > 240_000) {
-      return {
-        text: summary || chunks[0].slice(0, CHUNK),
-        note: "A dokumentum összefoglalása elérte az időkeretet, a kész rész megmaradt.",
-      };
-    }
-    try {
-      summary = await chat(
-        [
-          {
-            role: "system",
-            content: "Foglald össze magyarul a dokumentumrészt. Őrizd a neveket, dátumokat, számokat és helyszíneket. Legfeljebb 4000 karakter.",
-          },
-          {
-            role: "user",
-            content: summary
-              ? `Eddigi összefoglaló:\n${summary}\n\nKövetkező rész (${index + 1}/${chunks.length}):\n${chunks[index]}`
-              : chunks[index],
-          },
-        ],
-        { timeoutMs: 40_000 },
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        text: summary || chunks[0].slice(0, CHUNK),
-        note: `A dokumentum további részét nem sikerült összefoglalni: ${message}`,
-      };
-    }
+  const share = Math.floor(limit / chunks.length);
+  const results = await Promise.allSettled(
+    chunks.map((chunk, index) => condenseChunk(chunk, index, chunks.length, question, chat, Math.min(share, 5000))),
+  );
+  const failed = results.filter((result) => result.status === "rejected").length;
+  const text = results
+    .map((result, index) => (result.status === "fulfilled" ? result.value : chunks[index].slice(0, share)))
+    .join("\n\n");
+  const notes = ["A hosszú csatolmányt részenként, a kérdéshez tömörítettem."];
+  if (combined.length > CHUNK * MAX_CHUNKS) {
+    notes.push(`A dokumentum nagyon hosszú, az első ${CHUNK * MAX_CHUNKS} karakterét néztem meg.`);
   }
-
-  return {
-    text: summary,
-    note: omitted
-      ? "A dokumentum nagyon hosszú volt, az első négy rész összefoglalója készült el."
-      : "A hosszú dokumentumot részenként foglaltam össze.",
-  };
+  if (failed) notes.push(`${failed} résznél a tömörítés nem készült el, ott csak a rész eleje van meg.`);
+  return { text: text.slice(0, limit), note: notes.join(" ") };
 }
 
 export function imageParts(images) {

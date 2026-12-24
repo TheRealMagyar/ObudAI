@@ -16,6 +16,11 @@ function emojiId(stored) {
   return null;
 }
 
+// A Discord hol küldi az U+FE0F jelet az emoji végén, hol nem.
+function plainEmoji(text) {
+  return String(text || "").replace(/\uFE0F/g, "");
+}
+
 export function canonicalEmoji(raw) {
   const text = String(raw || "").trim();
   const custom = text.match(/^<(a)?:([A-Za-z0-9_]{2,32}):(\d{17,20})>$/);
@@ -33,14 +38,14 @@ export function sameEmoji(stored, emoji) {
   const id = emojiId(stored);
   if (id) return emoji?.id === id;
   if (emoji?.id) return false;
-  return Boolean(emoji?.name) && emoji.name === stored;
+  return Boolean(emoji?.name) && plainEmoji(emoji.name) === plainEmoji(stored);
 }
 
 export function sameStoredEmoji(left, right) {
   const leftId = emojiId(left);
   const rightId = emojiId(right);
   if (leftId || rightId) return Boolean(leftId) && leftId === rightId;
-  return left === right;
+  return plainEmoji(left) === plainEmoji(right);
 }
 
 function isRow(row) {
@@ -65,7 +70,11 @@ async function readState() {
       if (!Array.isArray(state.reactionRoles)) state.reactionRoles = [];
     }
   } catch (err) {
-    if (err?.code !== "ENOENT") console.error("A discord állapot olvasása nem sikerült. Üres listával indulok.");
+    if (err?.code !== "ENOENT") {
+      const backup = `${statePath}.hibas-${Date.now()}`;
+      await fs.rename(statePath, backup).catch(() => {});
+      console.error(`A discord állapot olvasása nem sikerült. Üres listával indulok, a régi fájl: ${backup}`);
+    }
     state = { reactionRoles: [] };
   }
   state.reactionRoles = state.reactionRoles.filter(isRow);
@@ -78,7 +87,9 @@ function ensureLoaded() {
 
 async function writeState() {
   await fs.mkdir(path.dirname(statePath), { recursive: true });
-  await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  const draft = `${statePath}.tmp`;
+  await fs.writeFile(draft, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  await fs.rename(draft, statePath);
 }
 
 function enqueue(task) {

@@ -2,18 +2,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { parseCompletion, visibleAnswer } from "./completion.js";
+import { models, timeoutForModel } from "./router.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 dotenv.config({ path: path.join(root, ".env") });
 
-const base = "https://genai.uni-obuda.hu/api";
-const apiKey = process.env.GENAI_API_KEY;
-export const model = process.env.GENAI_MODEL?.trim() || "Qwen3.8-Flash-Next";
-export const midModel = process.env.GENAI_MID_MODEL?.trim() || "qwen3.5:9b";
-export const visionModel = process.env.GENAI_VISION_MODEL?.trim() || "qwen3-vl:8b";
-export const reasoningModel = process.env.GENAI_REASONING_MODEL?.trim() || "gpt-oss:120b";
-export const codeModel = process.env.GENAI_CODE_MODEL?.trim() || "qwen38udq8xl";
-export const CHAT_TIMEOUT_MS = 45_000;
+const base = (process.env.GENAI_API_URL?.trim() || "https://genai.uni-obuda.hu/api").replace(/\/$/, "");
+const apiKey = process.env.GENAI_API_KEY?.trim();
+const VISION_TOKENS = 1200;
 
 export const systemPrompt = [
   "A neved Astra. Discordon beszélsz. Húsz körüli goth csaj vagy, kicsit elszabadult: röviden, élően, csipkelődve írsz.",
@@ -29,55 +25,48 @@ export const systemPrompt = [
   "Ne mutatkozz be termékként vagy platformként. A neved Astra.",
 ].join("\n");
 
-if (!apiKey) throw new Error("Hiányzik a GENAI_API_KEY.");
-
-const HARD = /bizonyít|levezet|számold ki|szamold ki|lépésről|lepesrol|gondold végig|gondold vegig|elemezd alaposan|dolgozat|jegyzőkönyv|jegyzokonyv|összehasonlít|osszehasonlit/i;
-const CODE = /```|\bfunction\b|\bclass\b|\bimport\b|\bdef\b|console\.|stack trace|hibakeres|debug|refactor|algoritmus|typescript|javascript|python|oldd meg|megoldás|megoldas|feladat/i;
-
-export function chooseModel({ text = "", hasImages = false, hasDocument = false, documentChars = 0 } = {}) {
-  if (hasImages) return visionModel;
-  if (hasDocument && CODE.test(text)) return codeModel;
-  const heavyDoc = hasDocument && (documentChars > 8000 || HARD.test(text));
-  if (heavyDoc) return reasoningModel;
-  if (CODE.test(text) && (text.length > 350 || /hibakeres|debug|refactor|algoritmus|```/.test(text))) return codeModel;
-  if (CODE.test(text) || HARD.test(text) || (hasDocument && documentChars > 1800)) return midModel;
-  return model;
+if (!apiKey) {
+  console.error("Hiányzik a GENAI_API_KEY. Másold a .env.example fájlt .env néven, és töltsd ki.");
+  process.exit(1);
 }
 
-export function timeoutFor(selected) {
-  if (selected === reasoningModel) return 180_000;
-  if (selected === visionModel) return 90_000;
-  if (selected === codeModel) return 150_000;
-  if (selected === midModel) return 70_000;
-  return CHAT_TIMEOUT_MS;
+class UpstreamError extends Error {
+  constructor(status, raw) {
+    super(upstreamMessage(status, raw));
+    this.name = "UpstreamError";
+    this.status = status;
+    this.missingModel = status === 404 || (status === 400 && /model/i.test(raw) && /not found|does not exist|unknown/i.test(raw));
+  }
 }
 
-export async function request(path, body, timeoutMs = CHAT_TIMEOUT_MS) {
-  const response = await fetch(`${base}${path}`, {
-    method: body ? "POST" : "GET",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      ...(body ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(timeoutMs),
+function upstreamMessage(status, raw) {
+  if (status === 401 || status === 403) return "A GenAI nem fogadta el a kulcsot.";
+  if (status === 404 || (status === 400 && /model.*not found/i.test(raw))) return "A kért modell most nem elérhető.";
+  if (status === 413) return "Ez túl hosszú a modellnek.";
+  if (status === 429) return "A GenAI most túlterhelt, próbáld újra egy perc múlva.";
+  return `A GenAI hibát adott (${status}).`;
+}
+
+async function request(route, body, timeoutMs, signal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const response = await fetch(`${base}${route}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   });
 
   const raw = await response.text();
   if (!response.ok) {
-    throw new Error(`${response.status}: ${raw.slice(0, 300)}`);
+    console.error(`GenAI ${response.status} (${body.model}):`, raw.slice(0, 300));
+    throw new UpstreamError(response.status, raw);
   }
-
   try {
     return parseCompletion(raw);
   } catch {
-    throw new Error(raw.slice(0, 180) || "A GenAI nem JSON-t küldött.");
+    console.error(`GenAI, nem JSON (${body.model}):`, raw.slice(0, 180));
+    throw new Error("A GenAI nem JSON-t küldött.");
   }
-}
-
-export async function listModels() {
-  const models = await request("/models");
-  return models.data.map((item) => item.id);
 }
 
 function directMessages(messages) {
@@ -85,50 +74,45 @@ function directMessages(messages) {
     if (index !== 0 || message.role !== "system" || typeof message.content !== "string") return message;
     return {
       ...message,
-      content: `${message.content}\nAzonnal a kész választ írd, a kérdező nyelvén, legfeljebb 4 mondatban. Ne gondolatmenetet, ne azt, hogy a user mit kérdez.`,
+      content: `${message.content}\nAzonnal a kész választ írd, a kérdező nyelvén. Ne gondolatmenetet, ne azt, hogy a user mit kérdez.`,
     };
   });
 }
 
-async function complete(messages, selected, timeoutMs, direct = false) {
+async function complete(messages, selected, { timeoutMs, maxTokens, signal, direct = false }) {
   const body = {
     model: selected,
     messages: direct ? directMessages(messages) : messages,
     stream: false,
     chat_template_kwargs: { enable_thinking: false },
   };
-  if (selected === visionModel) body.max_tokens = direct ? 220 : 320;
+  if (maxTokens) body.max_tokens = maxTokens;
+  else if (selected === models.vision) body.max_tokens = VISION_TOKENS;
 
   let result;
   try {
-    result = await request("/chat/completions", body, timeoutMs);
+    result = await request("/chat/completions", body, timeoutMs, signal);
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    if (!/400/.test(detail)) throw err;
+    if (err?.status !== 400 || err.missingModel) throw err;
     delete body.chat_template_kwargs;
-    result = await request("/chat/completions", body, timeoutMs);
+    result = await request("/chat/completions", body, timeoutMs, signal);
   }
 
   const content = visibleAnswer(result?.choices?.[0]?.message ?? {});
   if (content) return content;
-  if (!direct && selected === visionModel) return complete(messages, selected, timeoutMs, true);
+  if (!direct) return complete(messages, selected, { timeoutMs, maxTokens, signal, direct: true });
   throw new Error("A modell a gondolkodását adta vissza, kész válasz nélkül.");
 }
 
 export async function chat(messages, options = {}) {
-  const selected = options.model || model;
-  const timeoutMs = options.timeoutMs ?? timeoutFor(selected);
-  try {
-    return await complete(messages, selected, timeoutMs);
-  } catch (err) {
-    const missingModel = selected !== model && /model|not found|404|400/i.test(err instanceof Error ? err.message : String(err));
-    if (!missingModel) throw err;
-    return complete(messages, model, timeoutMs);
-  }
+  const selected = options.model || models.flash;
+  return complete(messages, selected, { ...options, timeoutMs: options.timeoutMs ?? timeoutForModel(selected) });
 }
 
 export function publicError(err) {
-  const raw = err instanceof Error ? err.message : String(err);
   if (err?.name === "TimeoutError" || err?.name === "AbortError") return "A művelet időkorlátja lejárt.";
+  if (err?.sqlState || err?.sqlMessage || /^(ER_|PROTOCOL_)/.test(err?.code || "")) return "Az adatbázis most nem válaszol.";
+  if (err instanceof TypeError && err.message === "fetch failed") return "A GenAI most nem elérhető.";
+  const raw = err instanceof Error ? err.message : String(err);
   return raw.replace(/Bearer\s+\S+/gi, "Bearer …").slice(0, 300) || "ismeretlen hiba";
 }

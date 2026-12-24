@@ -10,11 +10,14 @@ function cleanAnswer(text) {
   return String(text || "")
     .replace(/<think>[\s\S]*?<\/think>/gi, "")
     .replace(/<think>[\s\S]*$/gi, "")
+    .replace(/^[\s\S]*<\/think>/i, "")
     .trim();
 }
 
 function looksLikeScratchpad(text) {
-  return /^(okay[, ]|ok[, ]|let me|let's see|the user is asking|the user asked|wait[, ]|first,|i need to)/i.test(text.trim());
+  return /^(?:(?:okay|ok|alright|hmm|wait|first|so)[,.]?\s+)*(?:let me (?:think|see|look|analy[sz]e|check|break)|let's (?:see|think|look|analy[sz]e|break)|the user (?:is|asked|asks|wants|says|said|sent|wrote)|(?:i|we) need to (?:respond|answer|figure|analy[sz]e|think|look|write|solve))/i.test(
+    text.trim(),
+  );
 }
 
 function answerFrom(text) {

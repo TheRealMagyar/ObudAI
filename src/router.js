@@ -16,7 +16,11 @@ export const models = {
 const HISTORY_HINT = /beszélgetés|beszelgetes|kontextus|amit írtunk|amit irtunk|korábbi üzenet|korabbi uzenet|nézd vissza|nezd vissza|összefoglal.*(?:chat|beszélget|beszelget)|summarize(?: the)? chat|the conversation|previous messages/i;
 const FILE_HINT = /meme|\bkép\b|\bkep\b|képet|kepet|képen|kepen|pdf|fájl|fajl|doksi|dokumentum|csatol|zh\b|fenti|felett|fentebb|amit csatolt|amit küldt|amit kuldt|this image|the pdf|that file/i;
 const LONG_TASK = /oldd meg|elemezd|feladat|megold|pdf|docx|xlsx|pptx|képet|kepet|dokumentum|meme/i;
-const THANKS = /k[oö]sz/i;
+const THANKS = /^(?:kosz(?:i|ke|csi|onom|onjuk)?|thx|thanks|thank|ty|tysm)$/;
+const THANKS_FILLER = new Set([
+  "szepen", "nagyon", "szuper", "ok", "oke", "okes", "jo", "tok", "neked", "astra", "szia", "a", "az", "segitseget",
+  "valaszt", "ezt", "minden", "mindent", "is", "meg", "egyszer", "you", "so", "much", "for", "the", "help", "haver", "tesa",
+]);
 const SOLVE = /oldd meg|feladat|megold/i;
 const CODE = /```|\bfunction\b|\bclass\b|\bimport\b|\bdef\b|console\.|stack trace|hibakeres|debug|refactor|algoritmus|typescript|javascript|\bpython\b|\.py\b/i;
 const TASKS = new Set(["chat", "code", "vision", "vision_code", "reason", "mid"]);
@@ -33,8 +37,9 @@ const DEFAULT_REASON = {
 export function isThanks(instruction) {
   const text = (instruction || "").trim();
   if (!text || text.length > 80) return false;
-  if (/oldd|elemezd|pdf|feladat|nézd|nezd|mi van|hogyan|hogy|meme|kép|kep/i.test(text)) return false;
-  return THANKS.test(text);
+  if (text.includes("?")) return false;
+  const words = text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").match(/[a-z0-9]+/g) || [];
+  return words.some((word) => THANKS.test(word)) && words.every((word) => THANKS.test(word) || THANKS_FILLER.has(word));
 }
 
 export function needsHistory(instruction) {
@@ -60,37 +65,6 @@ export function classifyTurn({ prompt = "", hasFiles = false, hasImages = false 
   return "chat";
 }
 
-export function workPlan({ kind, instruction = "", hasImages = false, documentChars = 0 } = {}) {
-  const solve = SOLVE.test(instruction);
-  if (kind === "thanks" || kind === "chat") {
-    return { lane: "fast", model: models.flash, timeoutMs: 20_000, steps: [] };
-  }
-  if (kind === "history") {
-    return {
-      lane: "fast",
-      model: documentChars > 4000 ? models.mid : models.flash,
-      timeoutMs: documentChars > 4000 ? 70_000 : 45_000,
-      steps: [],
-    };
-  }
-  if (hasImages && solve) {
-    return { lane: "heavy", steps: ["vision", "code"], parallel: false, timeoutMs: 150_000 };
-  }
-  if (hasImages) {
-    return { lane: "heavy", steps: ["vision"], parallel: false, timeoutMs: 90_000 };
-  }
-  if (solve) {
-    return { lane: "heavy", steps: ["outline", "code"], parallel: true, timeoutMs: 150_000 };
-  }
-  if (documentChars > 8000) {
-    return { lane: "heavy", steps: ["reason"], parallel: false, timeoutMs: 180_000, fallback: models.mid };
-  }
-  if (documentChars > 1800) {
-    return { lane: "heavy", steps: ["mid"], parallel: false, timeoutMs: 70_000 };
-  }
-  return { lane: "fast", model: models.flash, timeoutMs: 45_000, steps: [] };
-}
-
 export function modelForStep(step) {
   if (step === "vision") return models.vision;
   if (step === "code") return models.code;
@@ -110,7 +84,7 @@ export function isAutoModel(model) {
   return value === "" || value === "obudai";
 }
 
-function timeoutForModel(model) {
+export function timeoutForModel(model) {
   if (model === models.reason) return 180_000;
   if (model === models.vision) return 90_000;
   if (model === models.code) return 150_000;
@@ -158,30 +132,31 @@ function textFromContent(content) {
     .join("\n");
 }
 
+function partsOf(message) {
+  const content = message?.content;
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) ? content : [];
+}
+
+// A bináris fájl mérete nem mond semmit a benne lévő szövegről, azt a kiolvasás után nézzük.
+function isBinaryFile(file) {
+  return /\.(pdf|docx?|xlsx?|pptx?|zip)$/i.test(file.name) || /pdf|officedocument|msword|ms-excel|ms-powerpoint|zip/.test(file.mime);
+}
+
 export function readSignals(messages) {
-  const content = lastUserMessage(messages)?.content;
-  const parts = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
-  let text = "";
+  const list = Array.isArray(messages) ? messages : [];
+  const text = textFromContent(lastUserMessage(list)?.content);
   let images = 0;
   let files = 0;
   let fileChars = 0;
-  for (const part of parts) {
-    if (typeof part === "string") {
-      text += part;
-      continue;
-    }
-    if (!part || typeof part !== "object") continue;
-    if (part.type === "text") text += String(part.text || "");
-    else if (hasImageUrl(part)) images += 1;
-    else if (part.type === "file") {
-      const file = fileRecord(part);
-      if (!file) continue;
-      if (isImageFile(file)) images += 1;
-      else {
-        files += 1;
-        const data = file.data.replace(/\s/g, "");
-        if (data) fileChars += Math.floor((data.length * 3) / 4);
-      }
+  for (const part of list.filter((message) => message?.role === "user").flatMap(partsOf)) {
+    if (hasImageUrl(part)) images += 1;
+    const file = fileRecord(part);
+    if (!file) continue;
+    if (isImageFile(file)) images += 1;
+    else {
+      files += 1;
+      if (!isBinaryFile(file)) fileChars += Math.floor((file.data.replace(/\s/g, "").length * 3) / 4);
     }
   }
   return {
@@ -241,7 +216,24 @@ export function alignDecision(decision, signals) {
     const task = fallbackTask({ ...signals, images: 0 });
     return { task, reason: decision.reason || DEFAULT_REASON[task], answer: task === "chat" ? decision.answer : "" };
   }
+  // A kis modell a fájl tartalmát nem látja, ezért nem válaszolhat helyette.
+  if (decision.task === "chat" && signals?.files > 0) {
+    const task = fallbackTask(signals);
+    return { task, reason: DEFAULT_REASON[task], answer: "" };
+  }
   return decision;
+}
+
+// A fájlok kiolvasása után derül ki, mi van bennük: szkennelt PDF-ből kép lesz, a rövid jegyzethez nem kell a nagy modell.
+export function adjustPlan(plan, { files = 0, images = 0, chars = 0 } = {}) {
+  if (plan.source === "request") return plan;
+  const move = (task) => ({ ...planForTask(task), draft: "", source: plan.source });
+  const sees = plan.steps?.includes("vision");
+  if (images > 0 && !sees) return move(plan.task === "code" ? "vision_code" : "vision");
+  if (images === 0 && sees) return move(plan.task === "vision_code" ? "code" : "mid");
+  if (files > 0 && plan.task === "reason" && chars <= 8000) return move("mid");
+  if (files > 0 && plan.task === "mid" && chars > 8000) return move("reason");
+  return plan;
 }
 
 export function planForTask(task, reason = "") {
@@ -372,12 +364,6 @@ export function listRouterModels() {
 
 export function textFromMessage(message) {
   return textFromContent(message?.content).trim();
-}
-
-export function planIncoming({ prompt = "", hasFiles = false, hasImages = false, documentChars = 0 } = {}) {
-  const kind = classifyTurn({ prompt, hasFiles, hasImages });
-  const plan = workPlan({ kind, instruction: prompt, hasImages, documentChars });
-  return { kind, lane: plan.lane, model: plan.model || modelForStep(plan.steps?.[0]), plan };
 }
 
 export function takeHeavySlot(queue) {

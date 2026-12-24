@@ -1,6 +1,11 @@
 import { EmbedBuilder, SlashCommandBuilder } from "discord.js";
 import { getNews, publicError } from "../api.js";
 
+function linkText(title) {
+  const text = String(title || "").replace(/[[\]]/g, "").trim();
+  return text.length > 200 ? `${text.slice(0, 199)}…` : text;
+}
+
 export const hirekCommand = {
   data: new SlashCommandBuilder()
     .setName("hirek")
@@ -28,9 +33,10 @@ export const hirekCommand = {
           items
             .map((item) => {
               const when = String(item.date || "").slice(0, 10).replaceAll("-", ".");
-              return `**${when}** [${item.title}](${item.url})`;
+              return `**${when}** [${linkText(item.title)}](${item.url})`;
             })
-            .join("\n"),
+            .join("\n")
+            .slice(0, 4096),
         )
         .setFooter({ text: "Innen: amk.uni-obuda.hu" });
       await interaction.editReply({ embeds: [embed] });

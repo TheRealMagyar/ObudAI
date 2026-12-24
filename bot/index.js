@@ -14,24 +14,13 @@ const token = process.env.DISCORD_TOKEN?.trim();
 const clientId = process.env.DISCORD_CLIENT_ID?.trim();
 const guildId = process.env.DISCORD_GUILD_ID?.trim();
 
-if (!token) throw new Error("Hiányzik a DISCORD_TOKEN.");
+if (!token) {
+  console.error("Hiányzik a DISCORD_TOKEN. Másold a .env.example fájlt .env néven, és töltsd ki.");
+  process.exit(1);
+}
 
 const commands = [helpCommand, commandsCommand, elemezdCommand, hirekCommand, reactionRoleCommand, embedCommand, monddCommand];
 const byName = new Map(commands.map((command) => [command.data.name, command]));
-
-let resolvedClientId = clientId;
-
-async function resolveClientId() {
-  if (resolvedClientId) return resolvedClientId;
-  const response = await fetch("https://discord.com/api/v10/oauth2/applications/@me", {
-    headers: { Authorization: `Bot ${token}` },
-  });
-  if (!response.ok) throw new Error("Hiányzik a DISCORD_CLIENT_ID.");
-  const application = await response.json();
-  if (!application.id) throw new Error("Hiányzik a DISCORD_CLIENT_ID.");
-  console.log(`Alkalmazásazonosító a tokenből: ${application.id}`);
-  return application.id;
-}
 
 const client = new Client({
   intents: [
@@ -42,6 +31,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessageReactions,
   ],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction],
+  allowedMentions: { parse: ["users"], repliedUser: true },
 });
 
 async function nicknameAstra(readyClient) {
@@ -66,14 +56,15 @@ async function nicknameAstra(readyClient) {
 
 client.once(Events.ClientReady, async (readyClient) => {
   const rest = new REST().setToken(token);
+  const applicationId = clientId || readyClient.application.id;
   const body = commands.map((command) => command.data.toJSON());
 
   try {
     if (guildId) {
-      await rest.put(Routes.applicationGuildCommands(resolvedClientId, guildId), { body });
+      await rest.put(Routes.applicationGuildCommands(applicationId, guildId), { body });
       console.log(`Slash parancsok regisztrálva ezen a szerveren: ${guildId}`);
     } else {
-      await rest.put(Routes.applicationCommands(resolvedClientId), { body });
+      await rest.put(Routes.applicationCommands(applicationId), { body });
       console.log("Slash parancsok globálisan regisztrálva.");
     }
   } catch (err) {
@@ -107,7 +98,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
-  if (!message.mentions.has(client.user)) return;
+  if (!message.mentions.has(client.user, { ignoreEveryone: true, ignoreRoles: true })) return;
   await handleMention(message, client);
 });
 
@@ -121,5 +112,10 @@ client.on(Events.MessageReactionRemove, (reaction, user) => {
 
 client.on(Events.Error, (err) => console.error(err));
 
-resolvedClientId = await resolveClientId();
-await client.login(token);
+try {
+  await client.login(token);
+} catch (err) {
+  const hint = /disallowed intents/i.test(err?.message || "") ? " Kapcsold be a Message Content Intentet a Developer Portalon." : "";
+  console.error(`A Discord-bejelentkezés nem sikerült: ${publicError(err)}${hint}`);
+  process.exit(1);
+}
